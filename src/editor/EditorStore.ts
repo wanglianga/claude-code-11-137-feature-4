@@ -10,6 +10,7 @@ import {
   createEmptyStats,
   type CellRef,
   type ProjectData,
+  type RegionRect,
   type RenderStats,
   type ToolId,
 } from '../core/types';
@@ -34,8 +35,10 @@ import {
   type ProjectStorage,
 } from '../core/storage';
 import { serializeProject, parseProjectFile, downloadTextFile } from '../core/serialize';
+import { computeSourceSignature, type PackLayoutMode } from '../core/scenePack';
+import { preparePackCandidate, type PackCandidate } from '../render/scenePackBake';
 
-export type ModalKind = null | 'projects' | 'export' | 'selftest' | 'help';
+export type ModalKind = null | 'projects' | 'export' | 'scenePack' | 'selftest' | 'help';
 
 export interface Toast {
   id: number;
@@ -105,6 +108,9 @@ export class EditorStore {
   projectList: ProjectMeta[] = [];
   autosaveMeta: ProjectMeta | null = null;
   toast: Toast | null = null;
+
+  /** 场景包：仅保存用户“打包生成”的完整候选；不写入工程身份 / 映射 / 历史。 */
+  packCandidate: PackCandidate | null = null;
 
   ready = false;
   initError: string | null = null;
@@ -599,6 +605,72 @@ export class EditorStore {
     Object.assign(this.stats, createEmptyStats(this.renderMode));
     this.renderer.reset();
     this.emit();
+  }
+
+  // ---- 场景包（轻量烘焙包 + 独立读取预览） ----
+
+  /**
+   * 打包：先生成完整候选（两种组织都编码→解码→逐格核对），全部通过后才保存并允许下载。
+   * 仅烘焙当前可见层合成结果的指定矩形；不改动工程身份、接头映射或撤销历史。
+   */
+  buildScenePack(rect: RegionRect, mode: PackLayoutMode): { ok: boolean; error?: string } {
+    if (!this.model || !this.atlas) return { ok: false, error: '工程或图集尚未就绪' };
+    const normalized = { x: rect.x, y: rect.y, w: Math.floor(rect.w), h: Math.floor(rect.h) };
+    if (!Number.isInteger(normalized.x) || !Number.isInteger(normalized.y) ||
+        normalized.w <= 0 || normalized.h <= 0) {
+      return { ok: false, error: '矩形必须为整数起点且宽高为正整数' };
+    }
+    const cells = normalized.w * normalized.h;
+    if (cells > 16384) {
+      return { ok: false, error: `区域过大：${normalized.w}×${normalized.h}=${cells} 格，上限 16384 格` };
+    }
+    try {
+      const signature = computeSourceSignature(this.model.data, normalized, mode);
+      const candidate = preparePackCandidate(
+        this.model.data,
+        this.atlas,
+        normalized,
+        this.atlas.info.tileSize,
+        mode,
+        signature,
+      );
+      this.packCandidate = candidate;
+      this.emit();
+      return { ok: true };
+    } catch (e) {
+      return { ok: false, error: (e as Error).message };
+    }
+  }
+
+  clearScenePack(): void {
+    this.packCandidate = null;
+    this.emit();
+  }
+
+  /** 当前工程相对某候选是否已“待重建”（图集/映射/图层/矩形/组织任一变化）。 */
+  isPackStale(candidate: PackCandidate, mode: PackLayoutMode): boolean {
+    if (!this.model) return true;
+    const sig = computeSourceSignature(this.model.data, candidate.rect, mode);
+    return sig !== candidate.sourceSignature;
+  }
+
+  /**
+   * 打包来源身份快照：打包开始时记录、结束前核对；用于断言打包未改动
+   * 地形身份 / 16 项映射 / 图层格数据 / 撤销栈（“不被压平”）。
+   */
+  packSourceIdentity(): {
+    cellCount: number;
+    terrainMappings: string;
+    layerCells: string;
+    undoDepth: number;
+  } {
+    const data = this.model.data;
+    return {
+      cellCount: this.model.cellCount(),
+      terrainMappings: JSON.stringify(data.terrains.map((t) => [t.id, t.mapping])),
+      layerCells: JSON.stringify(data.layers.map((l) => [l.id, l.cells])),
+      undoDepth: this.history.depth,
+    };
   }
 
   // ---- 撤销 / 重做 ----

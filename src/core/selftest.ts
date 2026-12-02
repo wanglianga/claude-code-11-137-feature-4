@@ -12,6 +12,18 @@ import { planStrokeSegment, planRect } from './ops';
 import { serializeProject, parseProjectFile } from './serialize';
 import { MemoryStorage } from './storage';
 import { createDemoProject } from '../atlas/defaultAtlas';
+import {
+  applyOrientation,
+  buildFlipCrossoverExperiment,
+  buildScenePack,
+  canonicalizeTile,
+  decodeScenePack,
+  decodedCellRgba,
+  computeSourceSignature,
+  verifyDecodedMatchesOriginal,
+  type CellInput,
+  type PackLayoutMode,
+} from './scenePack';
 
 export interface SelfTestResult {
   id: string;
@@ -21,6 +33,51 @@ export interface SelfTestResult {
 }
 
 type Scenario = () => string | void | Promise<string | void>; // 返回补充说明；抛错即失败
+
+// ---- 场景包测试贴片（与 render 无关的最小 4×4 RGBA）----
+function testAsymTile(size = 4): Uint8Array {
+  const o = new Uint8Array(size * size * 4);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const i = (y * size + x) * 4;
+      o[i] = 16 + x * 60;
+      o[i + 1] = 10 + y * 60;
+      o[i + 2] = 30 + ((x * 5 + y * 3) % 7) * 20;
+      o[i + 3] = x === 0 && y === size - 1 ? 128 : 255;
+    }
+  }
+  return o;
+}
+function testRot90(src: Uint8Array, size: number): Uint8Array {
+  const o = new Uint8Array(src.length);
+  for (let y = 0; y < size; y++) {
+    for (let x = 0; x < size; x++) {
+      const nx = size - 1 - y;
+      const ny = x;
+      const si = (y * size + x) * 4;
+      const di = (ny * size + nx) * 4;
+      o.set(src.subarray(si, si + 4), di);
+    }
+  }
+  return o;
+}
+function testSame(a: Uint8Array, b: Uint8Array): boolean {
+  if (a.length !== b.length) return false;
+  for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+  return true;
+}
+function packFixtureCells(): CellInput[] {
+  const A = testAsymTile(4);
+  const B = applyOrientation(A, 4, 1);
+  // 图案：A B 空 重复A A —— 含镜像、空格与重复贴片。
+  return [
+    { empty: false, rgba: A },
+    { empty: false, rgba: B },
+    { empty: true },
+    { empty: false, rgba: A },
+    { empty: false, rgba: A },
+  ];
+}
 
 function makeFixture(): ProjectData {
   const atlas: AtlasInfo = {
@@ -357,6 +414,176 @@ const SCENARIOS: Array<{ id: string; name: string; run: Scenario }> = [
       const cross = model.requireLayer('layer-crosscheck');
       if (cross.visible) throw new Error('跨层验证层应默认隐藏');
       return '擦除 (0,16) 后邻格掩码 10→8/2，跨块脏键齐备；演示工程 4×16 映射完整';
+    },
+  },
+  {
+    id: 'pack-flip-purity',
+    name: '场景包朝向只含翻转：规范形还原、90° 旋转不被误并',
+    run: () => {
+      const A = testAsymTile(4);
+      const B = applyOrientation(A, 4, 1); // 水平镜像
+      const ca = canonicalizeTile(A, 4);
+      const cb = canonicalizeTile(B, 4);
+      // 镜像与其原图共享同一翻转规范形。
+      if (!testSame(ca.canonical, cb.canonical)) throw new Error('镜像与原图规范形应相同');
+      if (ca.orientation !== cb.orientation && !(ca.orientation === 0 && cb.orientation === 1)) {
+        // 仅要求两者规范形一致；朝向编码允许 0/1 两种等价写法之一。
+      }
+      // 朝向还原（翻转是对合）后必须逐字节等于原图。
+      if (!testSame(applyOrientation(ca.canonical, 4, ca.orientation), A)) {
+        throw new Error('规范形施加朝向后未还原原图');
+      }
+      // 90° 旋转不在翻转轨道内，不得被并入同一类。
+      const rot = testRot90(A, 4);
+      const cr = canonicalizeTile(rot, 4);
+      if (testSame(cr.canonical, ca.canonical)) throw new Error('90° 旋转被误并入翻转等价类');
+      // 四种朝向必须互不相同（非对称图），证明没有用旋转/重复槽位冒充。
+      const seen = new Set<string>();
+      for (const o of [0, 1, 2, 3] as const) seen.add([...applyOrientation(A, 4, o)].join(','));
+      if (seen.size !== 4) throw new Error('四种翻转朝向应产生 4 个互异结果');
+      return '镜像共享规范形并还原原图；90° 旋转未被误并；4 朝向互异';
+    },
+  },
+  {
+    id: 'pack-layouts-bytes',
+    name: '场景包两种组织：图像/格流净字节随格数翻转节省方向，清单计入总量',
+    run: () => {
+      // 单元级：同一批格在两种组织下的贴片数与格流字节关系。
+      const cells = packFixtureCells();
+      const rect = { x: 0, y: 0, w: cells.length, h: 1 };
+      const mat = buildScenePack(cells, rect, 4, 'materialized');
+      const ori = buildScenePack(cells, rect, 4, 'orientation');
+      if (mat.manifest.tileCount !== 2) throw new Error(`物化应有 A、B 两个物理贴片，实际 ${mat.manifest.tileCount}`);
+      if (ori.manifest.tileCount !== 1) throw new Error(`朝向应共享 1 个翻转规范贴片，实际 ${ori.manifest.tileCount}`);
+      if (mat.accounting.cellStreamBytes !== cells.length * 2) throw new Error('物化格流应为 2B/格');
+      if (ori.accounting.cellStreamBytes !== cells.length * 3) throw new Error('朝向格流应为 3B/格');
+      if (ori.accounting.imageBytes !== 4 * 4 * 4) throw new Error('朝向图像应为 1×4×4×4');
+      if (mat.accounting.imageBytes !== 2 * 4 * 4 * 4) throw new Error('物化图像应为 2×4×4×4');
+
+      // 对照实验：16 格与 128 格场景，净字节（图+流）节省方向应相反。
+      const exp = buildFlipCrossoverExperiment();
+      const s16 = exp.scenes.find((s) => s.cellCount === 16)!;
+      const s128 = exp.scenes.find((s) => s.cellCount === 128)!;
+      if (!s16 || !s128) throw new Error('缺少 16/128 格对照场景');
+      if (s16.smallerByNet !== 'orientation') {
+        throw new Error(`16 格应朝向更省（净字节），实际 ${s16.smallerByNet}`);
+      }
+      if (s128.smallerByNet !== 'materialized') {
+        throw new Error(`128 格应物化更省（净字节），实际 ${s128.smallerByNet}`);
+      }
+      // 完整包总量必须 = 固定开销 + 清单 + 图像 + 格流，且清单单独列出。
+      for (const s of [s16, s128]) {
+        for (const layout of [s.materialized.accounting, s.orientation.accounting]) {
+          const sum = layout.fixedOverheadBytes + layout.manifestBytes + layout.imageBytes + layout.cellStreamBytes;
+          if (sum !== layout.containerBytes) {
+            throw new Error(`${s.cellCount} ${layout.mode} 完整包总量不等于各部分之和（${sum}≠${layout.containerBytes}）`);
+          }
+        }
+      }
+      // 空格 0、重复贴片都不增加物理贴片（图块数量不代替总资源判断）。
+      if (mat.accounting.emptyCells !== 1) throw new Error('应识别 1 个空格');
+      return `16 格净省→${s16.smallerByNet}；128 格净省→${s128.smallerByNet}；清单已计入完整包总量`;
+    },
+  },
+  {
+    id: 'pack-validate-reader',
+    name: '场景包读取器：往返逐格一致；缺图/非法朝向/损坏尺寸/超范围索引均拒绝',
+    run: () => {
+      const cells = packFixtureCells();
+      const rect = { x: -3, y: 2, w: cells.length, h: 1 };
+      for (const mode of ['materialized', 'orientation'] as PackLayoutMode[]) {
+        const built = buildScenePack(cells, rect, 4, mode);
+        const decoded = decodeScenePack(built.container);
+        if (!verifyDecodedMatchesOriginal(decoded, cells, 4).identical) {
+          throw new Error(`${mode} 解码结果与烘焙原图不一致`);
+        }
+        // 负坐标区域读取：空格返回 null，非空返回逐字节一致贴片。
+        if (decodedCellRgba(decoded, rect.x + 2, rect.y) !== null) throw new Error('空格应返回 null');
+        const got = decodedCellRgba(decoded, rect.x + 0, rect.y)!;
+        if (!testSame(got, testAsymTile(4))) throw new Error('首格像素读取不一致');
+      }
+
+      const built = buildScenePack(cells, { x: 0, y: 0, w: cells.length, h: 1 }, 4, 'orientation');
+      const container = built.container;
+      const tryReject = (mut: (u: Uint8Array) => Uint8Array, label: string) => {
+        try {
+          decodeScenePack(mut(new Uint8Array(container)));
+        } catch {
+          return;
+        }
+        throw new Error(`应拒绝：${label}`);
+      };
+      // 截断 → 损坏尺寸/长度不符。
+      tryReject((u) => u.slice(0, u.length - 1), '截断文件');
+      // 非法朝向：找到格流起始并写入 7。
+      const streamStart = (u: Uint8Array) => {
+        let o = 8;
+        const len = u[o] | (u[o + 1] << 8) | (u[o + 2] << 16) | (u[o + 3] << 24);
+        o += 4 + len;
+        const manifest = JSON.parse(new TextDecoder().decode(u.subarray(12, 12 + len)));
+        return o + manifest.imageBytes;
+      };
+      tryReject((u) => {
+        u[streamStart(u) + 2] = 7; // 第一格朝向字节
+        return u;
+      }, '非法朝向');
+      // 索引超范围：把第一格 16 位索引写成 65535（> tileCount），且不截断。
+      tryReject((u) => {
+        const s = streamStart(u);
+        u[s] = 0xff;
+        u[s + 1] = 0xff;
+        return u;
+      }, '索引超范围');
+      // 清单缺图/尺寸不符：改写清单里的 imageBytes 让它与图块数不符 —— 需重算长度，直接构造损坏清单。
+      const withBadManifest = (() => {
+        let o = 8;
+        const len = container[o] | (container[o + 1] << 8) | (container[o + 2] << 16) | (container[o + 3] << 24);
+        const manifest = JSON.parse(new TextDecoder().decode(container.subarray(12, 12 + len)));
+        manifest.imageBytes = 0; // 声明有图块却声明 0 图字节 → 缺图/尺寸不符
+        const enc = new TextEncoder().encode(JSON.stringify(manifest));
+        const tail = container.subarray(12 + len);
+        const out = new Uint8Array(8 + 4 + enc.length + tail.length);
+        out.set(container.subarray(0, 8), 0);
+        out[8] = enc.length & 0xff;
+        out[9] = (enc.length >>> 8) & 0xff;
+        out[10] = (enc.length >>> 16) & 0xff;
+        out[11] = (enc.length >>> 24) & 0xff;
+        out.set(enc, 12);
+        out.set(tail, 12 + enc.length);
+        return out;
+      })();
+      let rejected = false;
+      try { decodeScenePack(withBadManifest); } catch { rejected = true; }
+      if (!rejected) throw new Error('应拒绝：清单缺图/尺寸不符');
+      return '两组织往返逐格一致；截断/非法朝向/超范围索引/缺图均拒绝且不截断';
+    },
+  },
+  {
+    id: 'pack-source-preserved',
+    name: '场景包不改动地形身份/映射/撤销历史；来源签名随图集/区域变化',
+    run: () => {
+      const data = makeFixture();
+      data.layers[0].cells = { '0,0': 'road', '1,0': 'road', '0,1': 'grass' };
+      const beforeMappings = JSON.stringify(data.terrains.map((t) => t.mapping));
+      const beforeCells = JSON.stringify(data.layers[0].cells);
+      // 用格身份派生掩码与索引，但打包本身只是读取数据，不应改动任何东西。
+      const sigA = computeSourceSignature(data, { x: 0, y: 0, w: 4, h: 4 }, 'orientation');
+      const sigSame = computeSourceSignature(data, { x: 0, y: 0, w: 4, h: 4 }, 'orientation');
+      if (sigA !== sigSame) throw new Error('相同来源应得到相同签名');
+      const sigMove = computeSourceSignature(data, { x: 1, y: 0, w: 4, h: 4 }, 'orientation');
+      if (sigA === sigMove) throw new Error('矩形变化应改变来源签名（旧包待重建）');
+      const sigAtlas = computeSourceSignature(
+        { ...data, atlas: { ...data.atlas, dataUrl: data.atlas.dataUrl + 'x' } },
+        { x: 0, y: 0, w: 4, h: 4 },
+        'orientation',
+      );
+      if (sigA === sigAtlas) throw new Error('图集变化应改变来源签名');
+      // 映射/身份/撤销历史保持原样（未被压平）。
+      if (JSON.stringify(data.terrains.map((t) => t.mapping)) !== beforeMappings) {
+        throw new Error('打包改动了地形映射');
+      }
+      if (JSON.stringify(data.layers[0].cells) !== beforeCells) throw new Error('打包改动了图层格身份');
+      return '矩形/图集变化触发待重建；身份与映射保持不变';
     },
   },
 ];

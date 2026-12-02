@@ -10,6 +10,12 @@ import { ChunkRenderer } from '../render/ChunkRenderer';
 import { createEmptyStats } from './types';
 import { affectedChunkKeys } from './coords';
 import { renderRegion, compareCanvasesCellByCell } from '../render/tileDraw';
+import {
+  preparePackCandidate,
+  renderDecodedPackRegion,
+  compareDecodedPackToProject,
+} from '../render/scenePackBake';
+import { computeSourceSignature } from './scenePack';
 import { IndexedDbStorage } from './storage';
 
 function result(id: string, name: string, ok: boolean, detail: string): SelfTestResult {
@@ -172,6 +178,47 @@ export function bindBrowserSelfTestStore(store: EditorStore): void {
   editorStoreRef = store;
 }
 
+/**
+ * 真实 Canvas 端到端：把演示工程指定矩形烘焙成场景包（两种组织），
+ * 解码后仅凭包内字节重绘，并与烘焙原图逐格核对；同时确认包与工程来源签名一致（未压平）。
+ */
+async function checkScenePackRaster(): Promise<SelfTestResult> {
+  try {
+    const bundle = createDefaultAtlas();
+    const demo = createDemoProject(bundle);
+    const atlas = { image: bundle.canvas as CanvasImageSource, info: bundle.info };
+    // 取一个覆盖道路/水塘/石板的区域（含跨层隐藏层位置，验证其不被打包）。
+    const rect = { x: -4, y: -2, w: 8, h: 6 };
+    const tilePx = bundle.info.tileSize;
+
+    const results: string[] = [];
+    for (const mode of ['materialized', 'orientation'] as const) {
+      const sig = computeSourceSignature(demo, rect, mode);
+      const cand = preparePackCandidate(demo, atlas, rect, tilePx, mode, sig);
+      if (!cand.selected.compare.identical) {
+        throw new Error(`${mode} 候选解码逐格核对失败：${cand.selected.compare.mismatches.length} 格不一致`);
+      }
+      // 仅凭解码包重绘到画布，再与烘焙原图逐格比对（独立读取器端到端）。
+      const c = document.createElement('canvas');
+      renderDecodedPackRegion(c, cand.selected.decoded, tilePx);
+      const cmp = compareDecodedPackToProject(cand.selected.decoded, cand.baked);
+      if (!cmp.identical) throw new Error(`${mode} 解码预览与烘焙原图不一致：${cmp.mismatches.length} 格`);
+      if (c.width !== rect.w * tilePx || c.height !== rect.h * tilePx) {
+        throw new Error(`${mode} 预览画布尺寸错误`);
+      }
+      results.push(`${mode} ${cand.selected.built.container.length}B`);
+    }
+    return result(
+      'browser-scene-pack',
+      '场景包：烘焙→编码→解码→仅凭包字节重绘，逐格与烘焙原图一致',
+      true,
+      `${rect.w}×${rect.h} 格两组织均通过（${results.join('，')}）；隐藏层未打包`,
+    );
+  } catch (e) {
+    return result('browser-scene-pack', '场景包：烘焙→编码→解码→仅凭包字节重绘，逐格一致', false, (e as Error).message);
+  }
+}
+
 export async function runBrowserSelfChecks(): Promise<SelfTestResult[]> {
-  return [await checkExportAndHidden(), await checkChunkStale(), await checkIdb()];
+  return [await checkExportAndHidden(), await checkChunkStale(), await checkIdb(), await checkScenePackRaster()];
 }

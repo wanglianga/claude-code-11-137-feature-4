@@ -150,6 +150,10 @@ export function TopBar() {
           <Icon name="png" />
           <span className="btn-label">导出PNG</span>
         </button>
+        <button className="icon-btn" title="生成轻量场景包（烘焙可见层 · 独立读取预览）" onClick={() => store.setModal('scenePack')}>
+          <Icon name="package" />
+          <span className="btn-label">场景包</span>
+        </button>
         <button className="icon-btn" title="使用说明与验证步骤" onClick={() => store.setModal('help')}>
           <Icon name="help" />
         </button>

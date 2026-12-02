@@ -7,6 +7,7 @@ import { TerrainPanel } from './components/TerrainPanel';
 import { InspectorPanel } from './components/InspectorPanel';
 import { StatsPanel } from './components/StatsPanel';
 import { ExportDialog } from './components/ExportDialog';
+import { ScenePackDialog } from './components/ScenePackDialog';
 import { ProjectsDialog } from './components/ProjectsDialog';
 import { SelfTestDialog } from './components/SelfTestDialog';
 import { HelpDialog } from './components/HelpDialog';
@@ -113,6 +114,7 @@ export function App() {
       </div>
 
       {store.modal === 'export' && <ExportDialog />}
+      {store.modal === 'scenePack' && <ScenePackDialog />}
       {store.modal === 'projects' && <ProjectsDialog />}
       {store.modal === 'selftest' && <SelfTestDialog />}
       {store.modal === 'help' && <HelpDialog />}

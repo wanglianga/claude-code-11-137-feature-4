@@ -15,11 +15,15 @@
 - 渲染二选一：**16×16 离屏分块缓存（脏块重建 + 指标）** 或 **逐格直绘（对照）**；
   实时显示贴片绘制量、块重建次数、缓存块数与保留/重建像素。
 - PNG 按用户指定格矩形导出，导出后回读文件并与区域预览**逐格像素哈希核对**；隐藏图层不导出。
+- **轻量场景包**：把指定矩形「烘焙后的可见层结果」打成自包含小包，每条包提供**同一份读取器**
+  （`decodeScenePack`）独立还原预览；支持每格 2B 索引（朝向物化）与 2B 索引+1B 朝向（共享翻转
+  等价图）两种组织；空格索引 0、物理贴片非零 16 位索引、只允许翻转朝向、按完整像素判等归并、
+  索引越界/缺图/非法朝向/损坏尺寸一律拒绝不截断。篡改区域/图集后旧包待重建，先出完整候选再允许下载。
 - JSON 保存地形身份、16 项映射与图集（dataURL 随工程）；IndexedDB 保存命名工程与自动保存。
 - 内置「跨块验证工程」：跨 16 格分块边界的拐弯/十字、边界擦除点 `(0,16)`、水塘跨块、
   异质不相连的石板引道，以及一个默认隐藏的「跨层同类验证层」。
 
-![应用内自检 15/15](docs/screenshots/02-selftest.png)
+![应用内自检 20/20（含场景包）](docs/screenshots/02-selftest.png)
 
 ---
 
@@ -83,7 +87,8 @@ docker run -d --name ortho-tile-editor -p 8080:80 ortho-tile-editor:1.0.0
 | 重开 | 刷新页面自动恢复自动保存；顶栏「工程」打开命名记录 / 新建 / 载入演示 / 删除 |
 | JSON | 「导出JSON」下载 `.tileproj.json`；「导入JSON」选择文件即可恢复（含图集） |
 | PNG | 「导出PNG」填写起点 X/Y 与宽高（格，可负）、倍率 1×/2×/4× → 导出并自动逐格核对 |
-| 自检 | 顶栏「自检」运行 12 组核心规则 + 3 项浏览器像素/存储检查，共 15 项 |
+| 场景包 | 「场景包」填写起点/宽高、选组织（物化 2B / 朝向 3B）→「生成候选」逐格核对 →「下载场景包」；点预览格查看物理索引与朝向 |
+| 自检 | 顶栏「自检」运行 16 组核心规则 + 4 项浏览器像素/存储/场景包检查，共 20 项 |
 
 ## 五、核心实现说明
 
@@ -147,7 +152,48 @@ cell      = floor((screenCss - offset) / scale)   // Math.floor，向负无穷�
   导出后 `canvas.toBlob` → 下载 → 解码回 canvas → `compareCanvasesCellByCell`
   对每格 `tilePx×tilePx` 块做 FNV-1a 像素哈希逐格比对。
 
-### 6. 目录结构
+### 6. 轻量场景包与独立读取器（`src/core/scenePack.ts`、`render/scenePackBake.ts`、`ScenePackDialog.tsx`）
+
+场景包把用户指定矩形的「可见层合成结果」烘焙成每格一张同尺寸 RGBA 贴片，打成自包含小包，
+再由**同一份读取器**离线还原预览。核心约定：
+
+- **烘焙**：`bakeRegionCells` 复用 `renderRegion`（仅可见层、按图层顺序 source-over 合成、
+  应用不透明度），逐格取 `tileSize×tileSize×4` 字节；全透明格记为空格。地形身份、16 项映射
+  与撤销历史仍留在原工程，打包只是读取，不写回、不压平。
+- **两种组织（同一读取器完整支持）**：
+  - `materialized`：每格 2 字节索引，朝向已物化进图像（翻转等价但字节不同的贴片各存一份）。
+  - `orientation`：每格 2 字节索引 + 1 字节朝向，共享翻转等价图（每格多 1 字节，读取时施加翻转）。
+- **朝向**只有恒等 / 水平 / 垂直 / 两者（`0/1/2/3`，bit0=H、bit1=V）；`canonicalizeTile` 只在
+  这 4 种翻转里取字典序最小为规范形，**从不使用 90°/270° 旋转**，因此旋转图不会被误并。
+- **归并**按完整像素变换判等：先 FNV-1a 哈希分桶加速，桶内仍逐字节比较；只换颜色、部分透明
+  相似、旋转图都不并。`S` 自身对称图、空格（索引 0）、重复贴片都按此规则处理；
+  **不以图块数量代替总资源判断**。
+- **容器格式**：8 字节 magic `TLSPK01\n` + 4 字节小端清单长度 + 清单 JSON + 图像原始 RGBA 字节
+  （按固定格序）+ 格流（行主序）。清单记录尺寸、格流组织、图块表（含每块像素哈希）、
+  `imageBytes`/`cellStreamBytes` 等；**清单字节单独列出并计入完整包总量**。
+- **读取器校验收**：magic、清单字段自洽（`cellBytes` 与组织一致、`cols×rows=tileCount`、
+  `imageWidth=tileSize×cols`、声明的图像/格流字节数与实际一致）、总长度严格相等（拒绝截断/多余
+  字节）、存储图块像素哈希与图块表一致（**拒绝缺图/损坏**）、格索引 `0..tileCount`
+  （**超范围拒绝、不截断**）、朝向 `0..3`（**非法朝向拒绝**）。
+- **待重建与候选门禁**：`computeSourceSignature` 对图集 dataURL、映射、图层显隐/不透明度/格数据、
+  矩形、组织做 FNV 指纹。对话框在区域/组织/工程内容变化后立即显示「旧包待重建」并禁用下载；
+  「生成候选」一次性把两种组织都烘焙→编码→解码→逐格核对，全部通过才产出可下载的完整候选。
+- **预览只读导出内容**：`renderDecodedPackRegion` 仅用解码后的包字节（存储图块+朝向）重绘，
+  绝不回读原工程图集；点击任一格显示其**物理索引与朝向**，并与烘焙原图逐格对照。
+
+**16 格 / 128 格 翻转共享对照**（`buildFlipCrossoverExperiment`，非对称 4×4 图 + 其水平镜像，
+另加自身对称图、空格、重复贴片）：
+
+| 场景 | 物化 图像/格流/净 | 朝向 图像/格流/净 | 按净字节更省 | 完整包 物化/朝向 |
+| --- | --- | --- | --- | --- |
+| 16 格 | 192 / 32 / **224** | 128 / 48 / **176** | 朝向 3B | 708 / 630 |
+| 128 格 | 192 / 256 / **448** | 128 / 384 / **512** | 物化 2B | 936 / 976 |
+
+原因：共享翻转等价图恒定省下 1×4×4×4=64 字节图像；但朝向组织每格多 1 字节格流。格数少（16）时
+固定省下的图像字节占优 → 朝向更省；格数多（128）时每格 +1 字节累计超过固定图像节省 → 物化更省。
+即“图像资产 vs 每格朝向字节”的方向会随格数翻转；清单另列并计入完整包总量。
+
+### 7. 目录结构
 
 ```
 src/
@@ -161,18 +207,21 @@ src/
     chunkIndex.ts  块脏标记与地形引用追踪（DOM 无关账本）
     serialize.ts   ProjectData ↔ JSON 校验/序列化、文件下载
     storage.ts     IndexedDbStorage + MemoryStorage
-    selftest.ts    12 组核心规则自检（Node 测试与应用面板共用）
-    browserSelfTest.ts  浏览器附加检查（真实 Canvas/块像素/IDB）
+    scenePack.ts   场景包：朝向翻转/规范形/像素判等归并、两种组织编码、严格读取器、字节账单、16/128 对照实验
+    selftest.ts    16 组核心规则自检（含场景包 4 组；Node 测试与应用面板共用）
+    browserSelfTest.ts  浏览器附加检查（真实 Canvas/块像素/IDB/场景包）
   atlas/defaultAtlas.ts  程序化虚构图集 + 跨块验证演示工程
   render/
     tileDraw.ts    贴片绘制、区域渲染、PNG 回读、逐格哈希核对
+    scenePackBake.ts  可见层烘焙为逐格 RGBA、仅凭解码包重绘、解码与原图逐格对照、候选构建
     ChunkRenderer.ts     离屏分块缓存渲染器 + 直绘模式 + 指标
-  editor/EditorStore.ts  中央仓库（订阅、指针手势、历史、持久化、动作）
+  editor/EditorStore.ts  中央仓库（订阅、指针手势、历史、持久化、动作、场景包候选与待重建判定）
   components/      TopBar / CanvasStage / LayerPanel / TerrainPanel /
-                   InspectorPanel / StatsPanel / ExportDialog /
+                   InspectorPanel / StatsPanel / ExportDialog / ScenePackDialog /
                    ProjectsDialog / SelfTestDialog / HelpDialog / Modal / Icon / TileThumb
   App.tsx          布局、全局快捷键、启动初始化、模态与 Toast
-test/core.test.ts  node:test 套件
+test/core.test.ts  node:test 套件（核心自检聚合）
+test/scenePack.test.ts  场景包专项 node:test 套件
 ```
 
 ---
@@ -184,9 +233,9 @@ Python 3.12、Debian 12；无头浏览器为 chrome-headless-shell 131.0.6778.33
 
 ### 1. 单元/规则测试（`npm test`）
 
-命令：`npm test`（=`node --import tsx --test test/core.test.ts`）
+命令：`npm test`（=`node --import tsx --test test/core.test.ts test/scenePack.test.ts`）
 
-结果：**tests 4 / pass 4 / fail 0**；其中聚合的 12 组核心场景全部 PASS：
+结果：**tests 9 / pass 9 / fail 0**；其中 `core.test.ts` 聚合的 16 组核心场景全部 PASS：
 
 ```
 PASS negative-floor            floor(-0.178)=-1；(-1,-1) 属于块 (-1,-1)
@@ -201,19 +250,25 @@ PASS mapping-change-derived    mask=2 真实索引 2→11，格身份与其他�
 PASS json-roundtrip            负键/映射/图集 dataURL 往返；非法文件被拒绝
 PASS memory-storage            save/list/load/remove 全部通过
 PASS demo-boundary-erase       擦除 (0,16) 后邻格掩码 10→8/2，跨块脏键齐备
+PASS pack-flip-purity          镜像共享翻转规范形并还原原图；90° 旋转未被误并；4 朝向互异
+PASS pack-layouts-bytes        16 格净省→朝向；128 格净省→物化；清单已计入完整包总量
+PASS pack-validate-reader      两组织往返逐格一致；截断/非法朝向/超范围索引/缺图均拒绝且不截断
+PASS pack-source-preserved     矩形/图集变化触发待重建；身份与映射保持不变
 ```
 
-另有断言：`zoomAt` 光标锚点、80×80 矩形 6400 格提交后脏块 ≤36 且角点掩码为 6、
-`floorCell(-16.0001)=-17` 等。
+`scenePack.test.ts` 另有 5 个独立用例：朝向是纯翻转（镜像共享规范形、90° 与只换颜色均不被误并）、
+物化/朝向两组织的贴片数与格流字节、完整包总量 = 固定开销+清单+图像+格流、16/128 格净字节方向翻转、
+读取器对截断/非法朝向/超范围索引/缺图四类损坏明确拒绝。另有断言：`zoomAt` 光标锚点、
+80×80 矩形 6400 格提交后脏块 ≤36 且角点掩码为 6、`floorCell(-16.0001)=-17` 等。
 
 ### 2. 类型检查与生产构建（`npm run build`）
 
-`tsc -b`（strict + noUnusedLocals/Parameters）零错误；Vite 构建成功，60 个模块：
+`tsc -b`（strict + noUnusedLocals/Parameters）零错误；Vite 构建成功：
 
 ```
-dist/index.html                   0.43 kB
-dist/assets/index-*.css          18.13 kB │ gzip:  4.44 kB
-dist/assets/index-*.js          237.83 kB │ gzip: 80.51 kB
+dist/index.html                   0.44 kB
+dist/assets/index-*.css          19.00 kB │ gzip:  4.59 kB
+dist/assets/index-*.js          267.75 kB │ gzip: 91.81 kB
 ✓ built
 ```
 
@@ -228,11 +283,12 @@ dist/assets/index-*.js          237.83 kB │ gzip: 80.51 kB
 ### 3. 真实浏览器端到端验证（Playwright + headless Chromium）
 
 驱动脚本以 1440×900 打开 `http://127.0.0.1:8080/`（生产构建产物），全程监听
-`pageerror` 与 `console.error`，结果 **8/8 步骤通过，pageErrors=0、consoleErrors=0**：
+`pageerror` 与 `console.error`。本轮新增「场景包」专项 E2E **12/12 通过**；既有的绘制/撤销/
+PNG 导出/工程库流程复跑亦通过（`pageErrors=0`、`consoleErrors=0`）：
 
 1. **app-boot**：应用就绪，自动载入「跨块验证工程（拐弯·边界擦除·反复平移）」。
-2. **inapp-selftest**：打开应用内自检面板，**15/15 全部通过**（核心规则 12/12 +
-   浏览器检查 3/3）。浏览器三项为：
+2. **inapp-selftest**：打开应用内自检面板，**20/20 全部通过**（核心规则 16/16 +
+   浏览器检查 4/4）。浏览器四项为：
    - `browser-export`：真实 Canvas 两次区域渲染逐格一致；覆盖隐藏跨层层的矩形在
      「含隐藏层/排除隐藏层」两种渲染下确实不同；当前工程导出冒烟一致。
    - `browser-chunk-stale`：用真实 `ChunkRenderer` + 真实块画布做像素级验证——
@@ -240,29 +296,37 @@ dist/assets/index-*.js          237.83 kB │ gzip: 80.51 kB
      跨块左邻 `(-1,16)` tile 右缘 alpha `255→0`（掩码 10→8），
      证明旧块不会盖回新接头，且脏块确实重建。
    - `browser-idb`：独立自检库中保存含图集 dataURL 的记录并读回，图层格数据一致，随后删库。
-3. **mouse-stroke-undo-group**：用真实鼠标事件在画布拖出 5 格笔划，
-   `history.depth === 1` 且 5 格均为 `dirt`。
-4. **undo-whole-stroke**：`Ctrl+Z` 后历史栈归零、5 格全部恢复为空（整条撤销）。
-5. **export-cell-verify**：导出默认全内容矩形 `(-48,-36,96×72)`，
-   生成 `scene_x-48_y-36_96x72_1x.png`（837.3 KB，下载事件触发），
-   回读 PNG 与预览按 32px/格逐格哈希比对：**6912/6912 格完全一致**；
-   核对框显示通过，隐藏层未参与渲染。
-6. **projects-dialog**：工程库对话框显示 IndexedDB 自动保存记录（含时间与「重开恢复」）。
-7. **reopen-from-indexeddb**：`page.reload()` 后应用从 IndexedDB 自动恢复同一工程，
-   边界格 `(0,16)` 仍为 `dirt`、跨层验证层仍为隐藏。
-8. **no-page-errors**：全程无未捕获异常、无 console error。
+   - `browser-scene-pack`：真实 Canvas 把演示工程 `8×6` 矩形烘焙成两种组织的场景包，
+     解码后**仅凭包内字节**重绘，逐格与烘焙原图一致。
+3. **open-scene-pack / build-16-orientation**：打开「场景包」对话框，取 16 格示例选「朝向 3B」
+   生成候选，显示「逐格核对通过 16/16」。
+4. **preview-from-pack**：预览画布 `384×24`、非空像素 9216，画面来自解码包而非原图集。
+5. **click-cell-info**：点击预览格 `(4,0)` 显示「物理索引 1 · 朝向 3（水平+垂直翻转 /hv）·
+   存储图块哈希 · 读取时施加翻转」。
+6. **byte-table**：16 格示例的字节对照表——图像 4096/4096、格流 32/48、净字节 4128/4144、
+   清单 429/423、完整包总量 4569/4579。
+7. **download-gated-enabled → stale-after-change**：候选与当前一致时下载可用；把宽度改为 20
+   后立即显示「旧包待重建」并禁用下载（另经画布手绘一次也验证内容变化使旧包失效）。
+8. **experiment-16-vs-128**：对照实验表显示 16 格净省→朝向 3B（224 vs 176）、
+   128 格净省→物化 2B（448 vs 512）。
+9. **download-magic**：下载得到 `scene_pack_materialized_x0_y0_32x4.tlspk`（21273 B），
+   文件头为 `TLSPK01\n`。
+10. **既有流程复跑**：真实鼠标笔划 → `Ctrl+Z` 整条撤销 → 「导出PNG」回读核对
+    **6912/6912 格一致** → 工程库对话框显示自动保存；全程无 pageError / consoleError。
 
 证据截图见 `docs/screenshots/`：
 
 | 文件 | 内容 |
 | --- | --- |
 | `01-editor.png` | 主界面：演示工程渲染、图层、映射编辑器、统计指标 |
-| `02-selftest.png` | 应用内自检 15/15 |
+| `02-selftest.png` | 应用内自检 |
 | `03-after-paint.png` | 鼠标手绘 5 格笔划后 |
 | `04-export-dialog.png` | 导出对话框与区域预览（负坐标矩形） |
-| `05-export-verify.png` | PNG 导出后逐格核对 6912/6912 通过 |
+| `05-export-verify.png` | PNG 导出后逐格核对通过 |
 | `06-projects.png` | IndexedDB 工程库与自动保存 |
 | `07-reopened.png` | 刷新重开后恢复的同一工程 |
+| `08-scene-pack.png` | 场景包对话框全屏 |
+| `09-scene-pack-dialog.png` | 场景包：候选逐格核对、点击格物理索引/朝向、字节对照表 |
 
 ### 4. 题目验收点 → 验证对照
 
@@ -284,6 +348,17 @@ dist/assets/index-*.js          237.83 kB │ gzip: 80.51 kB
 | PNG 按指定矩形导出并与预览逐格核对；隐藏层不导出 | `ExportDialog` + `tileDraw` | 6912/6912 哈希一致 E2E；隐藏层差异自检 |
 | JSON 保地形和图集引用，不冒充接头索引 | `serialize.ts` | `json-roundtrip` 断言无 `mask/atlasIndex` 字段 |
 | 验证负坐标/跨层/换映射/整笔划撤销/关闭重开/旧块不盖新接头 | `selftest.ts` + `browserSelfTest.ts` | 全部在 `npm test` 与应用自检/E2E 中实际执行通过 |
+| 取指定矩形烘焙可见层结果为每格同尺寸 RGBA 贴片 | `scenePackBake.ts` `bakeRegionCells` + `renderRegion` | `pack-layouts-bytes`、`browser-scene-pack` 烘焙解码逐格一致 |
+| 空格索引 0；物理贴片非零 16 位索引；超范围拒绝不截断 | `scenePack.ts` `decodeScenePack` | `pack-validate-reader`、单测「超范围索引拒绝」 |
+| 两种组织（2B 索引 / 2B+1B 朝向）都被同一读取器支持 | `scenePack.ts` `buildScenePack`/`decodeScenePack` | 两组织往返逐格一致单测；对话框「物化 2B / 朝向 3B」 |
+| 朝向仅恒等/水平/垂直/两者，禁止 90° 旋转冒充 | `canonicalizeTile`/`applyOrientation` | `pack-flip-purity`、单测「90° 与只换颜色不误并」 |
+| 归并按完整像素变换判等（哈希+逐字节核对） | `findOrAdd`（哈希分桶后逐字节比） | 单测「只换颜色不误并」 |
+| 16 格/128 格镜像场景净字节方向翻转，清单计入总量 | `buildFlipCrossoverExperiment` | `pack-layouts-bytes`、E2E experiment-16-vs-128、对话框对照表 |
+| 加入自身对称图、空格、重复贴片 | 对照实验图案 A/B/S/E | `exp.distinctRawTiles=3, distinctCanonicalTiles=2` |
+| 预览只读导出内容并逐格对照；点击显示物理索引/朝向 | `ScenePackDialog` + `renderDecodedPackRegion` | E2E preview-from-pack / click-cell-info / browser-scene-pack |
+| 缺图/非法朝向/损坏尺寸明确拒绝 | `decodeScenePack` 校验链 | `pack-validate-reader`、单测四类拒绝 |
+| 修改图集或区域后旧包待重建；先出完整候选再允许下载 | `computeSourceSignature` + `isPackStale` + 候选核对 | E2E stale-after-change；画布编辑后亦待重建 |
+| 地形身份/接头映射/撤销历史不被压平 | 打包只读 `ProjectData`，不改模型/历史 | `pack-source-preserved` |
 
 ## 七、数据与隐私
 

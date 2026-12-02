@@ -6,7 +6,7 @@ export type IconName =
   | 'undo' | 'redo' | 'save' | 'folder' | 'png' | 'json' | 'check'
   | 'help' | 'eye' | 'eyeOff' | 'plus' | 'trash' | 'copy'
   | 'up' | 'down' | 'close' | 'upload' | 'reset' | 'zoomIn' | 'zoomOut'
-  | 'fit' | 'play' | 'layers' | 'grid' | 'spark' | 'doc';
+  | 'fit' | 'play' | 'layers' | 'grid' | 'spark' | 'doc' | 'package';
 
 const PATHS: Record<IconName, React.ReactNode> = {
   brush: (
@@ -67,6 +67,7 @@ const PATHS: Record<IconName, React.ReactNode> = {
   grid: <><rect x="3" y="3" width="18" height="18" rx="1" /><line x1="9" y1="3" x2="9" y2="21" /><line x1="15" y1="3" x2="15" y2="21" /><line x1="3" y1="9" x2="21" y2="9" /><line x1="3" y1="15" x2="21" y2="15" /></>,
   spark: <path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9z" />,
   doc: <><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" /><path d="M14 2v6h6" /></>,
+  package: <><path d="M21 8l-9-5-9 5v8l9 5 9-5z" /><path d="M3 8l9 5 9-5" /><path d="M12 13v8" /><path d="M7.5 5.5l9 5" /></>,
 };
 
 export function Icon({ name, ...rest }: { name: IconName } & SVGProps<SVGSVGElement>) {
